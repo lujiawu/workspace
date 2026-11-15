@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+# ws — ~/workspace 版本线管理。只做六件事，不做别的。
+# 依赖：git、awk。无配置文件（line.conf 就是配置）。
+set -euo pipefail
+
+WS_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+SRC="$WS_ROOT/sources"
+LINES="$WS_ROOT/lines"
+
+die()  { printf 'ws: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'ws: %s\n' "$*" >&2; }
+
+# 数据行 -> "repo<TAB>branch<TAB>flag"，忽略注释与空行
+entries() {
+  local f="$LINES/$1/line.conf"
+  [[ -f $f ]] || die "没有这条线：$1（缺 $f）"
+  awk '!/^[[:space:]]*#/ && NF >= 2 { print $1 "\t" $2 "\t" (NF >= 3 ? $3 : "-") }' "$f"
+}
+
+line_type() {
+  awk -F': *' '/^#[[:space:]]*类型:/{ print $2; exit }' "$LINES/$1/line.conf" 2>/dev/null
+}
+
+has_remote() { git -C "$1" remote get-url origin >/dev/null 2>&1; }
+
+branch_exists() {  # $1=源仓 $2=分支
+  git -C "$1" rev-parse --verify --quiet "refs/heads/$2" >/dev/null 2>&1 ||
+  git -C "$1" rev-parse --verify --quiet "refs/remotes/origin/$2" >/dev/null 2>&1
+}
+
+# 本地无该分支但 origin 有则建跟踪分支（worktree add 只认本地分支）
+ensure_branch() {
+  git -C "$1" rev-parse --verify --quiet "refs/heads/$2" >/dev/null 2>&1 && return 0
+  git -C "$1" rev-parse --verify --quiet "refs/remotes/origin/$2" >/dev/null 2>&1 || return 1
+  git -C "$1" branch --track "$2" "origin/$2" >/dev/null 2>&1
+}
+
+dirty_count() { git -C "$1" status --porcelain 2>/dev/null | wc -l | tr -d ' '; }
+
+# 输出 "ahead behind"，无 upstream 时输出 "- -"
+ab_count() {
+  local behind ahead
+  if read -r behind ahead < <(git -C "$1" rev-list --left-right --count '@{u}...HEAD' 2>/dev/null) && [[ -n ${ahead:-} ]]; then
+    printf '%s %s\n' "$ahead" "$behind"
+  else
+    printf -- '- -\n'
+  fi
+}
+
+# ---------- ls ----------
+cmd_ls() {
+  local line dir repo br flag n used=()
+  local -A seen
+  for line in $(ls -1 "$LINES" 2>/dev/null); do
+    [[ $line == _removed ]] && continue
+    [[ -f "$LINES/$line/line.conf" ]] || continue
+    printf '\n[%s]  %s%s\n' "$line" "$(line_type "$line")" \
+      "$([[ -f $LINES/$line/SNAPSHOT.md ]] && echo '  ✓快照' || echo '  ✗无快照')"
+    printf '  %-28s %-22s %6s %8s %10s\n' 仓 分支 脏 领先 落后
+    while IFS=$'\t' read -r repo br flag; do
+      dir="$LINES/$line/$repo"
+      seen[$repo]=1
+      if [[ ! -d $dir ]]; then
+        printf '  %-28s %-22s %6s %8s %10s\n' "$repo" "$br" '-' '-' '缺失'
+        continue
+      fi
+      local cur; cur=$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null)
+      [[ $cur == HEAD ]] && cur="detach@$br"
+      read -r ahead behind < <(ab_count "$dir")
+      n=$(dirty_count "$dir")
+      printf '  %-28s %-22s %6s %8s %10s\n' "$repo" "$cur" "$n" "$ahead" "$behind"
+    done < <(entries "$line")
+  done
+
+  # 未被任何线引用的仓
+  local orphan=()
+  for dir in "$SRC"/*/; do
+    [[ -d $dir ]] || continue
+    repo=$(basename "$dir")
+    [[ -n ${seen[$repo]:-} ]] || orphan+=("$repo")
+  done
+  printf '\n[sources] 未进任何线：%s\n' "${#orphan[@]}"
+  if (( ${#orphan[@]} )); then printf '  %s\n' "${orphan[@]}"; fi
+
+  local nore=()
+  for dir in "$SRC"/*/; do
+    [[ -d $dir ]] || continue
+    has_remote "$dir" || nore+=("$(basename "$dir")")
+  done
+  printf '\n[sources] 无 remote（不可重建）：%s\n' "${#nore[@]}"
+  if (( ${#nore[@]} )); then printf '  %s\n' "${nore[@]}"; fi
+
+  # 规则：sources/ 不留暂存改动，这里替他看一眼
+  local sidirty=()
+  for dir in "$SRC"/*/; do
+    [[ -d $dir ]] || continue
+    local n; n=$(dirty_count "$dir")
+    (( n > 0 )) && sidirty+=("$(basename "$dir")  $n 处")
+  done
+  printf '\n[sources] 有未提交改动：%s\n' "${#sidirty[@]}"
+  if (( ${#sidirty[@]} )); then printf '  %s\n' "${sidirty[@]}"; fi
+}
+
+# ---------- sync ----------
+cmd_sync() {
+  local dir
+  for dir in "$SRC"/*/; do
+    [[ -d $dir ]] || continue
+    if has_remote "$dir"; then
+      printf '  fetch %s\n' "$(basename "$dir")"
+      git -C "$dir" fetch --all --prune --quiet || warn "fetch 失败：$(basename "$dir")"
+    fi
+  done
+}
+
+# ---------- new ----------
+cmd_new() {
+  local line=${1:-}; [[ -n $line ]] || die "用法：ws new <线>"
+  [[ -f "$LINES/$line/line.conf" ]] || die "没有这条线：$line"
+  local repo br flag dir missing=()
+  local plan=()
+
+  while IFS=$'\t' read -r repo br flag; do
+    [[ -d "$SRC/$repo" ]] || { missing+=("仓不存在：$repo"); continue; }
+    branch_exists "$SRC/$repo" "$br" || missing+=("分支不存在：$repo  $br")
+    dir="$LINES/$line/$repo"
+    [[ -d $dir ]] || plan+=("$repo"$'\t'"$br"$'\t'"$flag")
+  done < <(entries "$line")
+
+  if (( ${#missing[@]} )); then
+    warn "预检未通过，什么都没建："
+    printf '  %s\n' "${missing[@]}" >&2
+    warn "先补分支或修改 line.conf，再重跑。"
+    exit 1
+  fi
+
+  if (( ${#plan[@]} == 0 )); then
+    printf '这条线的仓都已存在，跳过。\n'
+  else
+    while IFS=$'\t' read -r repo br flag; do
+      dir="$LINES/$line/$repo"
+      mkdir -p "$(dirname "$dir")"
+      ensure_branch "$SRC/$repo" "$br" || warn "本地建分支失败：$repo $br"
+      if [[ $flag == detach ]]; then
+        if ! err=$(git -C "$SRC/$repo" worktree add --detach "$dir" "$br" 2>&1); then
+          printf '%s\n' "$err" >&2; exit 1
+        fi
+        printf '  + %-28s %s (detach)\n' "$repo" "$br"
+      else
+        if ! err=$(git -C "$SRC/$repo" worktree add "$dir" "$br" 2>&1); then
+          printf '%s\n' "$err" >&2; exit 1
+        fi
+        printf '  + %-28s %s\n' "$repo" "$br"
+      fi
+    done <<< "$(printf '%s\n' "${plan[@]}")"
+  fi
+
+  printf '\n人工检查：本线各仓是否缺 .env / application-local.yml / 证书'
+  [[ -d "$WS_ROOT/assets/env/$line" ]] && printf '，来源见 ~/workspace/assets/env/%s/' "$line"
+  printf '\n'
+}
+
+# ---------- rm ----------
+cmd_rm() {
+  local line=${1:-}; [[ -n $line ]] || die "用法：ws rm <线> [--force]"
+  local force=0; [[ ${2:-} == --force ]] && force=1
+  [[ -d "$LINES/$line" ]] || die "没有这条线：$line"
+
+  local repo br flag dir blocked=()
+  while IFS=$'\t' read -r repo br flag; do
+    dir="$LINES/$line/$repo"
+    [[ -d $dir ]] || continue
+    local n; n=$(dirty_count "$dir")
+    if (( n > 0 )); then
+      blocked+=("脏改动 $n 处：$repo")
+      (( force )) && git -C "$dir" diff --stat | sed 's/^/    /'
+      continue
+    fi
+    local ahead; ahead=$(git -C "$dir" rev-list --count '@{u}..HEAD' 2>/dev/null || echo '?')
+    if [[ $ahead == '?' ]]; then
+      blocked+=("无 upstream：$repo")
+    elif (( ahead > 0 )); then
+      blocked+=("未推送 $ahead 个提交：$repo")
+    fi
+  done < <(entries "$line")
+
+  if [[ $(line_type "$line") == version && ! -f "$LINES/$line/SNAPSHOT.md" ]] && (( ! force )); then
+    blocked+=("版本线缺少 SNAPSHOT.md（先跑 ws snap $line）")
+  fi
+
+  if (( ${#blocked[@]} )); then
+    warn "拒绝删除，以下条件未满足："
+    printf '  %s\n' "${blocked[@]}" >&2
+    warn "脏改动和未推送提交不能用 --force 绕过，先处理干净。（--force 只跳过快照检查）"
+    exit 1
+  fi
+
+  # 不删文件，整条线移入 lines/_removed/，可回退
+  local dst="$LINES/_removed/${line}-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$dst"
+  while IFS=$'\t' read -r repo br flag; do
+    dir="$LINES/$line/$repo"
+    if [[ -d $dir ]]; then
+      git -C "$SRC/$repo" worktree remove --force "$dir" 2>/dev/null ||
+        git -C "$SRC/$repo" worktree remove "$dir"
+      printf '  - %s\n' "$repo"
+    fi
+  done < <(entries "$line")
+  cp -a "$LINES/$line/." "$dst/" 2>/dev/null || true
+  rm -rf "$LINES/$line"
+  printf '已移除，记录留在 %s\n' "${dst#$WS_ROOT/}"
+}
+
+# ---------- snap ----------
+cmd_snap() {
+  local line=${1:-}; [[ -n $line ]] || die "用法：ws snap <线>"
+  [[ -f "$LINES/$line/line.conf" ]] || die "没有这条线：$line"
+  local out="$LINES/$line/SNAPSHOT.md"
+  local repo br flag dir sha subj n
+  {
+    printf '# %s 快照\n\n' "$line"
+    printf '> 由 `ws snap` 生成，勿手改。采集时间：%s\n\n' "$(date '+%Y-%m-%d %H:%M')"
+    printf '| 仓 | 分支 | commit | 说明 | 脏 |\n|---|---|---|---|---|\n'
+    while IFS=$'\t' read -r repo br flag; do
+      dir="$LINES/$line/$repo"
+      if [[ ! -d $dir ]]; then
+        printf '| %s | %s | - | 未建 | - |\n' "$repo" "$br"; continue
+      fi
+      sha=$(git -C "$dir" rev-parse --short HEAD 2>/dev/null)
+      subj=$(git -C "$dir" log -1 --format='%s' 2>/dev/null | tr '|' '/')
+      n=$(dirty_count "$dir")
+      printf '| %s | %s | `%s` | %s | %s |\n' "$repo" "$br" "$sha" "$subj" "$n"
+    done < <(entries "$line")
+  } > "$out"
+  printf '已写入 %s\n' "${out#$WS_ROOT/}"
+}
+
+# ---------- doctor ----------
+cmd_doctor() {
+  local dir p pruned=0
+  for dir in "$SRC"/*/; do
+    [[ -d $dir ]] || continue
+    while read -r p; do
+      [[ -z $p ]] && continue
+      if [[ ! -d $p ]]; then
+        git -C "$dir" worktree prune
+        printf '  清理失效 worktree：%s\n' "$p"; pruned=1
+      fi
+    done < <(git -C "$dir" worktree list --porcelain 2>/dev/null | awk '/^worktree /{ print $2 }')
+  done
+
+  # lines/ 下存在但不是 worktree 的目录
+  local line sub
+  for line in $(ls -1 "$LINES" 2>/dev/null); do
+    [[ $line == _removed ]] && continue
+    for sub in "$LINES/$line"/*/; do
+      [[ -d $sub ]] || continue
+      [[ -e "$sub/.git" ]] || printf '  可疑：%s 不是 worktree\n' "${sub#$WS_ROOT/}"
+    done
+  done
+
+  if (( pruned == 0 )); then printf '  worktree 元数据正常\n'; fi
+  printf '  sources 仓数：%s\n' "$(find "$SRC" -maxdepth 1 -mindepth 1 -type d | wc -l | tr -d ' ')"
+}
+
+case ${1:-} in
+  ls)      cmd_ls ;;
+  sync)    cmd_sync ;;
+  new)     shift; cmd_new "$@" ;;
+  rm)      shift; cmd_rm "$@" ;;
+  snap)    shift; cmd_snap "$@" ;;
+  doctor)  cmd_doctor ;;
+  *)
+    cat <<'EOF'
+用法：ws <命令>
+
+  ls            所有线状态 + 未进线的仓 + 无 remote 的仓
+  sync          对所有 sources 执行 git fetch --all --prune
+  new <线>      按 line.conf 建 worktree（预检分支，已存在则跳过）
+  rm <线>       删线（脏 / 未推送 / 缺快照则拒绝；--force 强制）
+  snap <线>     生成 SNAPSHOT.md
+  doctor        worktree 元数据体检 + 可疑目录检查
+EOF
+esac
