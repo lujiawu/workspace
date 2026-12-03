@@ -52,6 +52,7 @@ OpenCode 与 Hermes 都读这个文件，不需要维护两份。
 | `~/workspace/bin/ws new <线>` | 按 line.conf 批量建 worktree（预检分支、幂等） |
 | `~/workspace/bin/ws rm <线>` | 删线（脏/未推送/缺快照则拒绝） |
 | `~/workspace/bin/ws snap <线>` | 生成 SNAPSHOT.md |
+| `~/workspace/bin/ws git [线] <status\|diff\|log\|show>` | 对线上所有仓批量跑只读 git（只列有内容的仓） |
 | `~/workspace/bin/ws doctor` | worktree 元数据体检 |
 
 不确定的事，先跑 `~/workspace/bin/ws doctor`，再跑 `~/workspace/bin/ws ls`，不要靠记忆。
@@ -64,3 +65,11 @@ OpenCode 与 Hermes 都读这个文件，不需要维护两份。
 | 在 `lines/<线>/<仓>` 里 | 能读到本文件 | **读不到**（该目录自带 `.git`，成了它的 root） |
 
 所以：**Hermes 要在 `~/workspace` 或 `~/workspace/lines/<线>` 启动**；进到单个仓里它会丢掉本文件的规则。OpenCode 没有这个限制。
+
+## 方案对焦与 KISS
+
+- 教训：曾将方案讨论中的确认推进成完整实施，并附加快照、任务表、租约和自建消费管理，导致复杂度远超用户预期。
+- 结合上下文理解“ok／继续”；方案对焦阶段的确认不自动代表代码实施授权。
+- 先用核心链路图明确职责和最小范围，再细化实现。
+- 优先复用已有能力。可靠性、认证、版本管理等附加机制须说明必要性与成本，不能自动并入首版。
+- 技能流程和子代理不得扩大任务范围；主代理负责控制整体复杂度，发现偏离时立即停下并收敛。

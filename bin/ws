@@ -3,7 +3,8 @@
 # 依赖：git、awk。无配置文件（line.conf 就是配置）。
 set -euo pipefail
 
-WS_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# readlink -f：允许 ~/.local/bin/ws 这样的软链入口，否则 WS_ROOT 会算成软链所在目录
+WS_ROOT=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)
 SRC="$WS_ROOT/sources"
 LINES="$WS_ROOT/lines"
 
@@ -235,6 +236,50 @@ cmd_snap() {
   printf '已写入 %s\n' "${out#$WS_ROOT/}"
 }
 
+# ---------- git ----------
+# 对一条线上的所有仓批量跑只读 git 命令。仓列表来自 line.conf，不另存清单。
+# 写操作（push/checkout/reset/clean…）故意不放开：一条命令打穿所有仓代价太大。
+cmd_git() {
+  local line=
+  [[ -f "$LINES/${1:-}/line.conf" ]] && { line=$1; shift; }
+  local sub=${1:-}
+  case $sub in
+    status|diff|log|show) ;;
+    *) die "ws git 只放开只读命令（status diff log show）；写操作请逐仓 git" ;;
+  esac
+  shift || true
+
+  # 未显式给线时用 cwd 推断（cwd 在 lines/<线>/ 任意深度）
+  local p=${PWD#"$LINES/"}
+  [[ -z $line && $p != "$PWD" && -f "$LINES/${p%%/*}/line.conf" ]] && line=${p%%/*}
+  [[ -n $line ]] || die "不在任何线里；用法：ws git [线] <status|diff|log|show> [git 参数]"
+  printf '[%s]\n' "$line"
+
+  local repo br dir out head rc shown=0 fail=0
+  while IFS=$'\t' read -r repo br flag; do
+    dir="$LINES/$line/$repo"
+    [[ -d $dir ]] || { warn "缺失：$repo"; continue; }
+    rc=0
+    # status 不带参数时用短格式：完整 status × N 个仓读不动
+    # 必须用 || rc=$? 兜住：本脚本开了 set -e，裸 out=$(git ...) 失败会直接终止整批
+    if [[ $sub == status && $# == 0 ]]; then
+      out=$(git -C "$dir" status -sb 2>&1) || rc=$?
+    else
+      out=$(git -C "$dir" "$sub" "$@" 2>&1) || rc=$?
+    fi
+    if (( rc )); then warn "$repo 失败：${out%%$'\n'*}"; fail=1; continue; fi
+    [[ -z $out ]] && continue            # diff/log 无输出
+    # status 短格式在干净仓只输出一行分支信息（无换行，剥不动），有变更才会是多行
+    [[ $out == '## '* && $out != *$'\n'* ]] && continue
+    head=$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null) || head='?'
+    printf '\n== %s [%s]\n%s\n' "$repo" "$head" "$out"
+    shown=1
+  done < <(entries "$line")
+  (( shown )) || printf '  无变更\n'
+  # 有仓失败就让整体退出码非 0，方便脚本判断
+  if (( fail )); then exit 1; fi
+}
+
 # ---------- doctor ----------
 cmd_doctor() {
   local dir p pruned=0
@@ -269,6 +314,7 @@ case ${1:-} in
   new)     shift; cmd_new "$@" ;;
   rm)      shift; cmd_rm "$@" ;;
   snap)    shift; cmd_snap "$@" ;;
+  git)     shift; cmd_git "$@" ;;
   doctor)  cmd_doctor ;;
   *)
     cat <<'EOF'
@@ -279,6 +325,8 @@ case ${1:-} in
   new <线>      按 line.conf 建 worktree（预检分支，已存在则跳过）
   rm <线>       删线（脏 / 未推送 / 缺快照则拒绝；--force 强制）
   snap <线>     生成 SNAPSHOT.md
+  git [线] <status|diff|log|show> [参数]
+                对线上所有仓批量跑只读 git 命令；线缺省取当前所在线
   doctor        worktree 元数据体检 + 可疑目录检查
 EOF
 esac
