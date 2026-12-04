@@ -1,75 +1,51 @@
 # AGENTS.md — workspace
 
-多仓工作区：`sources/` 存每个远端仓的唯一真身，`lines/` 用 git worktree 组织版本线。
+这是多仓管理骨架，入口是 `bin/ws`；业务构建与测试按目标仓自己的指令执行。OpenCode 与 Hermes 共用本文件。
 
-OpenCode 与 Hermes 都读这个文件，不需要维护两份。
+## 工作边界
 
-## 规则
+- 每个远端仓的唯一真身在 `~/workspace/sources/`；业务代码改动放在 `~/workspace/lines/<线>/<仓>/` 的 worktree，sources 不留未提交改动。只读检查、部署类操作可直接在 sources 做；本骨架自身的修改就在 workspace 根仓完成。
+- 不另 clone 或复制一份仓来工作；发现重复副本先核对并询问保留哪份。
+- `lines/<线>/line.conf` 是仓与分支配置的唯一来源：`仓名 分支 [detach]`，示例见 `examples/line.conf`。版本线目录用版本号，临时线用 `feat-xxx` / `hotfix-x.y.z`；实际状态以 `ws ls` 为准。
+- Hermes 从 Git root 向下加载指令，须在 `~/workspace` 或 `~/workspace/lines/<线>` 启动；进入单个业务仓会读不到本文件。OpenCode 可从嵌套仓向上发现本文件。
 
-1. **仓的唯一真身只有一份，在 `~/workspace/sources/`。** 不复制第二份。
-2. **要改代码就开一条线**，在 `~/workspace/lines/<线>/` 里干。`sources/` 里不留暂存改动。
-3. **线的真相源是 `line.conf`**，状态不手写，跑 `~/workspace/bin/ws ls`。
-4. **版本号 = 目录名，分支 = 它的来源。** 版本线用 `2.6.0`，临时线用 `feat-xxx` / `hotfix-x.y.z`。
-5. **不做需要「同步」的事。** 出现两份副本就先停下来，先问该删哪份。
+## 版本线命令
 
-## 第一条命令
+命令用完整路径 `~/workspace/bin/ws`，不依赖当前目录或 PATH。
 
 ```bash
-~/workspace/bin/ws ls          # 所有线的状态：分支 / 脏文件 / 领先落后 / 快照
-~/workspace/bin/ws sync        # 所有 sources 拉取远端（每天第一件事）
+~/workspace/bin/ws ls                       # 先看状态；领先/落后基于本地远端引用
+~/workspace/bin/ws sync                     # 每天首次工作 fetch 全部 sources；不 pull/merge
+~/workspace/bin/ws new <线>                 # 先准备 line.conf；分支须已在本地或 origin 存在
+~/workspace/bin/ws git <线> diff            # 批量只读 Git；另支持 status/log/show 和附加参数
+~/workspace/bin/ws snap <线>                # 生成 SNAPSHOT.md，不手改
+~/workspace/bin/ws rm <线>                  # 移除 worktree，归档剩余线文件到 lines/_removed/
+~/workspace/bin/ws doctor                   # 检查并 prune 失效 worktree 元数据，会写 Git 元数据
 ```
 
-## 目录
+- `ws new` 跳过已存在的目录，不会替它切换分支；新 worktree 不自动准备 `.env`、`application-local.yml` 或证书，按需查 `assets/env/<线>/`。
+- `ws git` 省略线名时从 cwd 推断，workspace 根目录必须显式给线名；Git 写操作逐仓执行。
+- `ws rm` 拒绝脏改动、无 upstream 或未推送提交；版本线还须先 `ws snap`。`--force` 仅跳过快照检查，归档不是代码备份。
+- 本仓无自动测试/CI 配置；改 `bin/ws` 至少运行 `bash -n bin/ws`。`ws new/rm/sync/doctor` 有副作用，不作为纯只读验证命令。
 
-| 路径 | 作用 |
-|---|---|
-| `~/workspace/sources/` | 每个远端仓的唯一真身；只读类、部署类仓直接在这里干活 |
-| `~/workspace/lines/` | 版本视图（worktree）+ 临时工作线 |
-| `~/workspace/docs/` | 工程词典：代码侧、运维侧、架构地图（本仓通用部分） |
-| `~/workspace/docs/local/` | 内部工程知识，**不进 git** |
-| `~/workspace/assets/` | 不进 git 的运行时资产与本地配置来源 |
-| `~/workspace/examples/` | `line.conf` 等示例 |
-| `~/workspace/scratch/` | 试验田，随时可删 |
-| `~/workspace/bin/ws` | 管线管理脚本 |
+## 业务工程入口
 
-## 工程词典（进源码前先查）
+进业务源码或起服务前，按问题读取 `~/workspace/docs/local/`：
 
-| 要知道什么 | 读哪 |
-|---|---|
-| JDK/构建/测试铁律/服务端口/依赖方向 | `~/workspace/docs/local/engineering.md` |
-| 部署命令/启动顺序/关键约束 | `~/workspace/docs/local/ops.md` |
-| 日志体系/配置体系/排障/监控 | `~/workspace/docs/local/troubleshooting.md` |
-| 架构意图与部署边界 | `~/workspace/docs/local/code-map.md` |
+- `engineering.md`：JDK、构建、测试约束、服务端口与依赖方向。
+- `ops.md`：部署命令、启动顺序与运行约束。
+- `troubleshooting.md`：日志、配置与排障。
+- `code-map.md`：仓之间的职责、架构意图与部署边界。
 
-`docs/local/` 缺失时说明还没建工程词典，不要凭空猜服务端口或部署顺序。
+缺失时先查目标仓配置，不猜端口或部署顺序。`docs/local/`、`assets/` 不进 Git；根仓 `.gitignore` 使用白名单，新增根目录文件或目录时检查是否被忽略。
 
-## 工具
+## 交接与共享上下文
 
-| 命令 | 用途 |
-|---|---|
-| `~/workspace/bin/ws ls` | 全局状态表 |
-| `~/workspace/bin/ws sync` | fetch 全部 sources |
-| `~/workspace/bin/ws new <线>` | 按 line.conf 批量建 worktree（预检分支、幂等） |
-| `~/workspace/bin/ws rm <线>` | 删线（脏/未推送/缺快照则拒绝） |
-| `~/workspace/bin/ws snap <线>` | 生成 SNAPSHOT.md |
-| `~/workspace/bin/ws git [线] <status\|diff\|log\|show>` | 对线上所有仓批量跑只读 git（只列有内容的仓） |
-| `~/workspace/bin/ws doctor` | worktree 元数据体检 |
+- OpenCode 用 `/matt-handoff`；两端执行会话交接都读取 `/home/lujiawu/workspace/.opencode/skills/handoff/SKILL.md`。项目级适配复用 Matt 原始要求，原始仓及软链接目标保持不变。
+- 会话交接保存到 `~/workspace/handoff/`，不依赖 TMPDIR；该目录与项目级 handoff skill 进 Git。记录目标、决策、实际进度、阻塞与下一步，引用已有 Spec、ticket、提交和报告，不复制正文；不保存凭据，不把交接视为验收或完成证明。
+- `~/workspace/wiki` 是软链接，唯一真身为 `/home/lujiawu/wikis/xm_working`。操作前读 `wiki/AGENTS.md`，按需读 `wiki/wiki/SCHEMA.md`（均相对 workspace）；需求、Spec、ticket 和开发测试交付遵循 Wiki 现有契约，会话交接只引用它们。
 
-不确定的事，先跑 `~/workspace/bin/ws doctor`，再跑 `~/workspace/bin/ws ls`，不要靠记忆。
+## 范围控制
 
-## 两个 harness 的差异
-
-| | OpenCode | Hermes |
-|---|---|---|
-| 查找方式 | 从 cwd 一路向上 | 从 git root 向下到 cwd |
-| 在 `lines/<线>/<仓>` 里 | 能读到本文件 | **读不到**（该目录自带 `.git`，成了它的 root） |
-
-所以：**Hermes 要在 `~/workspace` 或 `~/workspace/lines/<线>` 启动**；进到单个仓里它会丢掉本文件的规则。OpenCode 没有这个限制。
-
-## 方案对焦与 KISS
-
-- 教训：曾将方案讨论中的确认推进成完整实施，并附加快照、任务表、租约和自建消费管理，导致复杂度远超用户预期。
-- 结合上下文理解“ok／继续”；方案对焦阶段的确认不自动代表代码实施授权。
-- 先用核心链路图明确职责和最小范围，再细化实现。
-- 优先复用已有能力。可靠性、认证、版本管理等附加机制须说明必要性与成本，不能自动并入首版。
-- 技能流程和子代理不得扩大任务范围；主代理负责控制整体复杂度，发现偏离时立即停下并收敛。
+- 方案讨论先用核心链路图明确职责与最小范围；“ok／继续”不自动授权完整实施。
+- 优先复用已有能力；附加可靠性、认证或版本管理机制先说明必要性和成本。技能流程与子代理不得扩大范围，主代理发现偏离须收敛。
